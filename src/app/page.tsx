@@ -95,18 +95,23 @@ export default function TradingTerminal() {
       const res = await fetch('/api/arb/matrix');
       const json = await res.json();
       if (!json.ok) throw new Error(json.error || 'Failed to load spread matrix');
-      setRows(json.rows || []);
+      const incoming: SpreadRow[] = json.rows || [];
+      setRows((prev) => {
+        const defaultMints = new Set(incoming.map((r) => r.mint));
+        const customRows = prev.filter((r) => !defaultMints.has(r.mint));
+        return [...customRows, ...incoming];
+      });
       setSolPrice(json.solPrice || 60);
       setSolChange(json.solChange24h || 0);
-      if (json.rows?.length && !selectedMint) {
-        setSelectedMint(json.rows[0].mint);
+      if (incoming.length) {
+        setSelectedMint((prev) => prev || incoming[0].mint);
       }
     } catch (e) {
       setErrorMsg((e as Error).message);
     } finally {
       setLoadingMatrix(false);
     }
-  }, [selectedMint]);
+  }, []);
 
   useEffect(() => {
     loadMatrix();
