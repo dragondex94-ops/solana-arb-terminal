@@ -72,8 +72,10 @@ export default function TradingTerminal() {
 
   const [walletAddr, setWalletAddr] = useState<string | null>(null);
   const [solBalance, setSolBalance] = useState<number | null>(null);
+  const [tokenBalance, setTokenBalance] = useState<number | null>(null);
   const [side, setSide] = useState<'BUY' | 'SELL'>('BUY');
   const [sizeSol, setSizeSol] = useState<number>(0.1);
+  const [sellTokenAmt, setSellTokenAmt] = useState<string>('100');
   const [slippageBps, setSlippageBps] = useState<number>(50);
   const [quote, setQuote] = useState<JupiterQuote | null>(null);
   const [quoteHost, setQuoteHost] = useState<string>(JUP_HOSTS[0]);
@@ -138,15 +140,13 @@ export default function TradingTerminal() {
     setQuoteLoading(true);
     const inputMint = side === 'BUY' ? SOL_MINT : selectedRow.mint;
     const outputMint = side === 'BUY' ? selectedRow.mint : SOL_MINT;
+    const parsedSell = Math.max(0, Number(sellTokenAmt) || 0);
     const amount =
       side === 'BUY'
         ? Math.round(sizeSol * 1e9)
         : Math.max(
             1,
-            Math.round(
-              ((sizeSol * solPrice) / Math.max(0.0000001, selectedRow.priceUsd)) *
-                Math.pow(10, selectedRow.decimals),
-            ),
+            Math.round(parsedSell * Math.pow(10, selectedRow.decimals)),
           );
     const params = `inputMint=${inputMint}&outputMint=${outputMint}&amount=${amount}&slippageBps=${slippageBps}`;
     for (const host of JUP_HOSTS) {
@@ -164,7 +164,7 @@ export default function TradingTerminal() {
     }
     setQuote(null);
     setQuoteLoading(false);
-  }, [selectedRow, side, sizeSol, solPrice, slippageBps]);
+  }, [selectedRow, side, sizeSol, sellTokenAmt, slippageBps]);
 
   useEffect(() => {
     fetchLiveQuote();
@@ -180,12 +180,27 @@ export default function TradingTerminal() {
     return w.phantom?.solana || w.solflare || w.solana || null;
   };
 
-  const loadBalance = useCallback(async (addr: string) => {
+  const loadBalance = useCallback(async (addr: string, mint?: string) => {
     try {
-      const res = await fetch(`/api/rpc/balance?address=${encodeURIComponent(addr)}`);
+      const q = mint
+        ? `/api/rpc/balance?address=${encodeURIComponent(addr)}&mint=${encodeURIComponent(mint)}`
+        : `/api/rpc/balance?address=${encodeURIComponent(addr)}`;
+      const res = await fetch(q);
       const json = await res.json();
       if (json.ok && typeof json.sol === 'number') {
         setSolBalance(json.sol);
+        if (typeof json.tokenBalance === 'number') {
+          setTokenBalance(json.tokenBalance);
+          if (json.tokenBalance > 0) {
+            setSellTokenAmt(
+              json.tokenBalance >= 100
+                ? json.tokenBalance.toFixed(2)
+                : json.tokenBalance.toFixed(4),
+            );
+          }
+        } else if (mint) {
+          setTokenBalance(0);
+        }
       } else {
         setSolBalance(null);
       }
@@ -193,6 +208,12 @@ export default function TradingTerminal() {
       setSolBalance(null);
     }
   }, []);
+
+  useEffect(() => {
+    if (walletAddr && selectedRow?.mint) {
+      loadBalance(walletAddr, selectedRow.mint);
+    }
+  }, [walletAddr, selectedRow?.mint, loadBalance]);
 
   const handleWallet = async () => {
     const provider = getProvider();
@@ -204,6 +225,7 @@ export default function TradingTerminal() {
       await provider.disconnect?.().catch(() => {});
       setWalletAddr(null);
       setSolBalance(null);
+      setTokenBalance(null);
       return;
     }
     try {
@@ -215,7 +237,7 @@ export default function TradingTerminal() {
       if (!pk) throw new Error('Wallet public key missing');
       const addr = pk.toString();
       setWalletAddr(addr);
-      loadBalance(addr);
+      loadBalance(addr, selectedRow?.mint);
       setErrorMsg(null);
     } catch (e) {
       setErrorMsg((e as Error).message);
@@ -260,15 +282,13 @@ export default function TradingTerminal() {
     try {
       const inputMint = side === 'BUY' ? SOL_MINT : selectedRow.mint;
       const outputMint = side === 'BUY' ? selectedRow.mint : SOL_MINT;
+      const parsedSell = Math.max(0, Number(sellTokenAmt) || 0);
       const amount =
         side === 'BUY'
           ? Math.round(sizeSol * 1e9)
           : Math.max(
               1,
-              Math.round(
-                ((sizeSol * solPrice) / Math.max(0.0000001, selectedRow.priceUsd)) *
-                  Math.pow(10, selectedRow.decimals),
-              ),
+              Math.round(parsedSell * Math.pow(10, selectedRow.decimals)),
             );
       const qRes = await fetch(
         `${quoteHost}/quote?inputMint=${inputMint}&outputMint=${outputMint}&amount=${amount}&slippageBps=${slippageBps}`,
@@ -296,7 +316,7 @@ export default function TradingTerminal() {
       const { signature } = await provider.signAndSendTransaction(tx);
       setTxSig(signature);
       setExecMsg('Trade executed on Solana Mainnet!');
-      loadBalance(walletAddr);
+      loadBalance(walletAddr, selectedRow.mint);
     } catch (e) {
       setExecMsg(`Cancelled / Error: ${(e as Error).message}`);
     } finally {
@@ -655,26 +675,78 @@ export default function TradingTerminal() {
 
               <div className="rounded-xl bg-slate-950/90 border border-slate-800 p-3.5 space-y-2.5">
                 <div className="flex justify-between text-xs text-slate-400 font-bold">
-                  <span>{side === 'BUY' ? 'SIZE (SOL)' : 'EQUIVALENT SIZE (SOL)'}</span>
-                  <span>{solBalance !== null ? `Bal: ${solBalance.toFixed(4)} SOL` : ''}</span>
+                  <span>{side === 'BUY' ? 'SIZE (SOL)' : `SELL AMOUNT (${selectedRow?.symbol || 'TOKEN'})`}</span>
+                  <span>
+                    {side === 'BUY'
+                      ? solBalance !== null
+                        ? `Bal: ${solBalance.toFixed(4)} SOL`
+                        : ''
+                      : tokenBalance !== null
+                        ? `Bal: ${tokenBalance >= 100 ? tokenBalance.toFixed(2) : tokenBalance.toFixed(4)} ${selectedRow?.symbol || ''}`
+                        : ''}
+                  </span>
                 </div>
-                <div className="text-2xl font-black font-mono text-white">{sizeSol} SOL</div>
-                <div className="grid grid-cols-4 gap-1.5">
-                  {[0.05, 0.1, 0.25, 0.5].map((amt) => (
-                    <button
-                      key={amt}
-                      type="button"
-                      onClick={() => setSizeSol(amt)}
-                      className={`py-1.5 rounded-lg text-xs font-bold border ${
-                        sizeSol === amt
-                          ? 'bg-blue-500 border-blue-400 text-white'
-                          : 'bg-slate-900 border-slate-700 text-slate-300'
-                      }`}
-                    >
-                      {amt}
-                    </button>
-                  ))}
-                </div>
+                {side === 'BUY' ? (
+                  <>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0.001"
+                        value={sizeSol}
+                        onChange={(e) => setSizeSol(Math.max(0.001, Number(e.target.value) || 0))}
+                        className="w-full bg-transparent text-2xl font-black font-mono text-white outline-none"
+                      />
+                      <span className="text-sm font-bold text-slate-400">SOL</span>
+                    </div>
+                    <div className="grid grid-cols-4 gap-1.5">
+                      {[0.05, 0.1, 0.25, 0.5].map((amt) => (
+                        <button
+                          key={amt}
+                          type="button"
+                          onClick={() => setSizeSol(amt)}
+                          className={`py-1.5 rounded-lg text-xs font-bold border ${
+                            sizeSol === amt
+                              ? 'bg-blue-500 border-blue-400 text-white'
+                              : 'bg-slate-900 border-slate-700 text-slate-300'
+                          }`}
+                        >
+                          {amt}
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        step="any"
+                        min="0"
+                        value={sellTokenAmt}
+                        onChange={(e) => setSellTokenAmt(e.target.value)}
+                        className="w-full bg-transparent text-2xl font-black font-mono text-white outline-none"
+                      />
+                      <span className="text-sm font-bold text-slate-400">{selectedRow?.symbol || ''}</span>
+                    </div>
+                    <div className="grid grid-cols-4 gap-1.5">
+                      {[25, 50, 75, 100].map((pct) => (
+                        <button
+                          key={pct}
+                          type="button"
+                          onClick={() => {
+                            const bal = tokenBalance || 0;
+                            const val = (bal * pct) / 100;
+                            setSellTokenAmt(val >= 100 ? val.toFixed(2) : val.toFixed(4));
+                          }}
+                          className="py-1.5 rounded-lg text-xs font-bold border bg-slate-900 hover:bg-rose-500/20 border-slate-700 text-slate-200"
+                        >
+                          {pct === 100 ? 'MAX' : `${pct}%`}
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                )}
               </div>
 
               <div className="flex items-center justify-between text-xs">
@@ -752,7 +824,7 @@ export default function TradingTerminal() {
                   : walletAddr
                     ? side === 'BUY'
                       ? `Buy ${selectedRow?.symbol || ''} (${sizeSol} SOL) →`
-                      : `Sell ${selectedRow?.symbol || ''} → SOL →`
+                      : `Sell ${sellTokenAmt || '0'} ${selectedRow?.symbol || ''} → SOL →`
                     : 'Connect Wallet to Trade'}
               </button>
 
