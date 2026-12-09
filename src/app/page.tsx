@@ -1,8 +1,17 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Connection, VersionedTransaction } from '@solana/web3.js';
+import { VersionedTransaction } from '@solana/web3.js';
 import type { SpreadRow } from '@/lib/coingecko';
+
+interface CandlePoint {
+  t: number;
+  o: number;
+  h: number;
+  l: number;
+  c: number;
+  v: number;
+}
 
 interface JupiterQuote {
   outAmount: string;
@@ -57,7 +66,7 @@ export default function TradingTerminal() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const [tf, setTf] = useState<'15M' | '1H' | '4H'>('1H');
-  const [closes, setCloses] = useState<number[]>([]);
+  const [candles, setCandles] = useState<CandlePoint[]>([]);
   const [signal, setSignal] = useState<string>('MEAN REVERSION');
   const [volatilityPct, setVolatilityPct] = useState<number>(0);
 
@@ -111,7 +120,7 @@ export default function TradingTerminal() {
       .then((r) => r.json())
       .then((j) => {
         if (j.ok) {
-          setCloses(j.closes || []);
+          setCandles(Array.isArray(j.candles) ? j.candles : []);
           setSignal(j.signal || 'MEAN REVERSION');
           setVolatilityPct(j.volatilityPct || 0);
         }
@@ -168,10 +177,13 @@ export default function TradingTerminal() {
 
   const loadBalance = useCallback(async (addr: string) => {
     try {
-      const conn = new Connection('https://api.mainnet-beta.solana.com', 'confirmed');
-      const { PublicKey } = await import('@solana/web3.js');
-      const lamports = await conn.getBalance(new PublicKey(addr));
-      setSolBalance(lamports / 1e9);
+      const res = await fetch(`/api/rpc/balance?address=${encodeURIComponent(addr)}`);
+      const json = await res.json();
+      if (json.ok && typeof json.sol === 'number') {
+        setSolBalance(json.sol);
+      } else {
+        setSolBalance(null);
+      }
     } catch {
       setSolBalance(null);
     }
@@ -221,6 +233,7 @@ export default function TradingTerminal() {
         return exists ? prev.map((x) => (x.mint === custom.mint ? custom : x)) : [custom, ...prev];
       });
       setSelectedMint(custom.mint);
+      setSearchQ('');
     } catch (e) {
       setErrorMsg((e as Error).message);
     } finally {
@@ -295,20 +308,45 @@ export default function TradingTerminal() {
     return Math.round(rows.reduce((s, r) => s + r.spreadBps, 0) / rows.length);
   }, [rows]);
 
-  const chartSvg = useMemo(() => {
-    const pts = closes.length >= 2 ? closes : [1, 1];
-    const min = Math.min(...pts);
-    const max = Math.max(...pts);
-    const span = max - min || 1;
-    const coords = pts.map((v, i) => {
-      const x = (i / Math.max(1, pts.length - 1)) * 600;
-      const y = 128 - ((v - min) / span) * 108;
-      return `${x.toFixed(1)},${y.toFixed(1)}`;
+  const candleLayout = useMemo(() => {
+    if (candles.length === 0) return { items: [], minPrice: 0, maxPrice: 0 };
+    const lows = candles.map((c) => c.l);
+    const highs = candles.map((c) => c.h);
+    const minPrice = Math.min(...lows);
+    const maxPrice = Math.max(...highs);
+    const span = maxPrice - minPrice || minPrice * 0.01 || 1;
+    const w = 600;
+    const h = 150;
+    const padY = 12;
+    const plotH = h - padY * 2;
+    const step = w / candles.length;
+    const bodyW = Math.max(6, Math.min(20, step * 0.58));
+
+    const toY = (price: number) => padY + ((maxPrice - price) / span) * plotH;
+
+    const items = candles.map((c, idx) => {
+      const cx = idx * step + step / 2;
+      const yHigh = toY(c.h);
+      const yLow = toY(c.l);
+      const yOpen = toY(c.o);
+      const yClose = toY(c.c);
+      const yTop = Math.min(yOpen, yClose);
+      const bodyH = Math.max(3, Math.abs(yClose - yOpen));
+      const up = c.c >= c.o;
+      return {
+        key: `${c.t}-${idx}`,
+        cx,
+        yHigh,
+        yLow,
+        yTop,
+        bodyW,
+        bodyH,
+        color: up ? '#10b981' : '#f43f5e',
+      };
     });
-    const line = coords.join(' ');
-    const area = `0,140 ${line} 600,140`;
-    return { line, area };
-  }, [closes]);
+
+    return { items, minPrice, maxPrice };
+  }, [candles]);
 
   const estimatedOut = useMemo(() => {
     if (!selectedRow || !quote?.outAmount) return '—';
@@ -316,6 +354,14 @@ export default function TradingTerminal() {
     const val = Number(quote.outAmount) / Math.pow(10, dec);
     return val >= 100 ? val.toFixed(2) : val >= 1 ? val.toFixed(3) : val.toFixed(5);
   }, [quote, selectedRow, side]);
+
+  const arbStats = useMemo(() => {
+    if (!selectedRow) return { savingsPct: '0.00%', netBps: 0, netUsd: '0.00' };
+    const savingsPct = `${(selectedRow.spreadBps / 100).toFixed(2)}%`;
+    const netBps = Math.max(0, selectedRow.spreadBps - 10);
+    const netUsd = (sizeSol * solPrice * (netBps / 10_000)).toFixed(2);
+    return { savingsPct, netBps, netUsd };
+  }, [selectedRow, sizeSol, solPrice]);
 
   const topOpportunities = useMemo(
     () => rows.slice().sort((a, b) => b.spreadBps - a.spreadBps).slice(0, 3),
@@ -341,7 +387,7 @@ export default function TradingTerminal() {
                 </span>
               </div>
               <p className="text-xs text-slate-400">
-                Cross-DEX Arbitrage Spreads (Raydium vs Orca vs Meteora) • Powered by CoinGecko
+                Cross-DEX Arbitrage Spreads, Candlesticks &amp; Smart Jupiter Execution • Powered by CoinGecko
               </p>
             </div>
           </div>
@@ -423,7 +469,7 @@ export default function TradingTerminal() {
 
         {/* Main 12-Col Terminal */}
         <main className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          {/* Left 8 Cols: Spread Matrix + Momentum Chart */}
+          {/* Left 8 Cols: Spread Matrix + Candlestick Momentum Chart */}
           <section className="lg:col-span-8 space-y-4">
             <div className="term-panel rounded-2xl p-4 sm:p-5 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -489,7 +535,7 @@ export default function TradingTerminal() {
               </div>
             </div>
 
-            {/* OHLCV Momentum Chart */}
+            {/* OHLCV Candlestick Momentum Chart */}
             {selectedRow ? (
               <div className="term-panel rounded-2xl p-4 sm:p-5 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-3">
@@ -534,28 +580,42 @@ export default function TradingTerminal() {
                   </div>
                 </div>
 
-                <div className="rounded-xl bg-slate-950/85 border border-slate-800/90 p-3">
-                  <svg className="w-full h-40" viewBox="0 0 600 140" preserveAspectRatio="none">
-                    <defs>
-                      <linearGradient id="arbGrad" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="0%" stopColor={selectedRow.change24hPct >= 0 ? '#10b981' : '#f43f5e'} stopOpacity="0.35" />
-                        <stop offset="100%" stopColor="#3b82f6" stopOpacity="0" />
-                      </linearGradient>
-                    </defs>
-                    <polygon fill="url(#arbGrad)" points={chartSvg.area} />
-                    <polyline
-                      fill="none"
-                      stroke={selectedRow.change24hPct >= 0 ? '#10b981' : '#f43f5e'}
-                      strokeWidth="3"
-                      points={chartSvg.line}
-                    />
+                <div className="rounded-xl bg-slate-950/85 border border-slate-800/90 p-3 relative">
+                  <div className="flex justify-between text-[10px] font-mono text-slate-500 mb-1">
+                    <span>High: {fmtPrice(candleLayout.maxPrice || selectedRow.priceUsd)}</span>
+                    <span>Low: {fmtPrice(candleLayout.minPrice || selectedRow.priceUsd)}</span>
+                  </div>
+                  <svg className="w-full h-44" viewBox="0 0 600 150" preserveAspectRatio="none">
+                    <line x1="0" y1="37" x2="600" y2="37" stroke="rgba(148,163,184,0.12)" strokeDasharray="4 4" />
+                    <line x1="0" y1="75" x2="600" y2="75" stroke="rgba(148,163,184,0.12)" strokeDasharray="4 4" />
+                    <line x1="0" y1="113" x2="600" y2="113" stroke="rgba(148,163,184,0.12)" strokeDasharray="4 4" />
+                    {candleLayout.items.map((c) => (
+                      <g key={c.key}>
+                        <line
+                          x1={c.cx}
+                          x2={c.cx}
+                          y1={c.yHigh}
+                          y2={c.yLow}
+                          stroke={c.color}
+                          strokeWidth="2"
+                        />
+                        <rect
+                          x={c.cx - c.bodyW / 2}
+                          y={c.yTop}
+                          width={c.bodyW}
+                          height={c.bodyH}
+                          rx="2"
+                          fill={c.color}
+                        />
+                      </g>
+                    ))}
                   </svg>
                 </div>
               </div>
             ) : null}
           </section>
 
-          {/* Right 4 Cols: Execution Ticket */}
+          {/* Right 4 Cols: Execution Ticket + Arb Profit Edge */}
           <aside className="lg:col-span-4 term-panel rounded-2xl p-4 sm:p-5 flex flex-col justify-between space-y-4">
             <div className="space-y-4">
               <div className="flex items-center justify-between">
@@ -647,9 +707,15 @@ export default function TradingTerminal() {
                     </span>
                   </div>
                   <div className="flex justify-between">
-                    <span className="text-slate-400">Best DEX Venue</span>
+                    <span className="text-slate-400">Best DEX Savings</span>
                     <span className="font-mono font-bold text-blue-300">
-                      {selectedRow.bestVenue} ({selectedRow.spreadBps} bps spread)
+                      +{arbStats.savingsPct} on {selectedRow.bestVenue}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Est. Net Arb Edge (after fees)</span>
+                    <span className="font-mono font-bold text-emerald-300">
+                      +${arbStats.netUsd} ({arbStats.netBps} bps)
                     </span>
                   </div>
                   <div className="flex justify-between">
